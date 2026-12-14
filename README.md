@@ -4,7 +4,7 @@
 
 ## 安装
 酒馆 → 扩展 → 安装扩展，填入：
-`https://github.com/xingxingxingxiao44-create/mingruis-miya` （分支留空）
+`https://github.com/chaiyawen978-dev/mingruis-miya` （分支留空）
 
 ## 使用
 入口：扩展设置里的「批量清理」→「打开批量清理」，或魔杖菜单里的「批量清理」。
