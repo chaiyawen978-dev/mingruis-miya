@@ -1,9 +1,11 @@
 // 批量清理 · SillyTavern / TauriTavern 前端扩展
 // 角色卡（可连带世界书、聊天记录）、世界书、美化（UI 主题 + 正则脚本）多选，一次确认全部删除。
 const MODULE = 'batch_cleaner';
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const TITLE = '批量清理';
 const CHANGELOG = [
+    '新增「预设」页：对话补全、文本补全、指令/上下文模板、系统提示词、推理格式等预设都能多选批量删除',
+    '正在使用的预设会标出并自动保留，不会误删',
     '全新扩展「批量清理」上线',
     '角色卡多选删除，可连带删除绑定的世界书和聊天记录',
     '世界书被其他角色共用时自动保留，不会误删',
@@ -72,8 +74,35 @@ async function loadWorldInfoModule() {
 }
 
 /* ---------------- 数据 ---------------- */
-const data = { chars: [], worlds: [], themes: [], regex: [], charLore: [] };
-const sel = { chars: new Set(), worlds: new Set(), themes: new Set(), regex: new Set() };
+const data = { chars: [], worlds: [], themes: [], regex: [], charLore: [], presets: [] };
+const sel = { chars: new Set(), worlds: new Set(), themes: new Set(), regex: new Set(), presets: new Set() };
+const PGROUPS = [
+    ['openai', '对话补全预设', s => s?.openai_setting_names],
+    ['textgenerationwebui', '文本补全预设', s => s?.textgenerationwebui_preset_names],
+    ['instruct', '指令模板', s => (s?.instruct || []).map(x => x?.name)],
+    ['context', '上下文模板', s => (s?.context || []).map(x => x?.name)],
+    ['sysprompt', '系统提示词', s => (s?.sysprompt || []).map(x => x?.name)],
+    ['reasoning', '推理格式', s => (s?.reasoning || []).map(x => x?.name)],
+    ['kobold', 'KoboldAI 预设', s => s?.koboldai_setting_names],
+    ['novel', 'NovelAI 预设', s => s?.novelai_setting_names],
+];
+const pmOf = api => { try { return ctx().getPresetManager?.(api) || null; } catch (e) { return null; } };
+function presetNames(api, settings, getter) {
+    const pm = pmOf(api);
+    try {
+        if (pm?.getPresetList) {
+            const { preset_names } = pm.getPresetList();
+            const arr = Array.isArray(preset_names) ? preset_names : Object.keys(preset_names || {});
+            if (arr.length) return arr.map(String);
+        }
+    } catch (e) { /* ignore */ }
+    const g = getter(settings);
+    return Array.isArray(g) ? g.filter(Boolean).map(String) : [];
+}
+function activePreset(api) {
+    try { const n = pmOf(api)?.getSelectedPresetName?.(); if (n) return String(n); } catch (e) { /* ignore */ }
+    try { const o = document.querySelector(`select[data-preset-manager-for="${api}"]`); const t = o?.selectedOptions?.[0]?.textContent; return t ? t.trim() : ''; } catch (e) { return ''; }
+}
 
 async function loadData() {
     const c = ctx();
@@ -88,6 +117,11 @@ async function loadData() {
     data.worlds = [...new Set(worlds.map(String))].sort((a, b) => a.localeCompare(b, 'zh'));
     data.themes = (Array.isArray(settings?.themes) ? settings.themes : []).filter(t => t && t.name).map(t => ({ name: String(t.name) }));
     data.regex = Array.isArray(c.extensionSettings?.regex) ? c.extensionSettings.regex.filter(r => r && typeof r === 'object') : [];
+    data.presets = [];
+    for (const [api, label, getter] of PGROUPS) {
+        const act = activePreset(api);
+        for (const n of [...new Set(presetNames(api, settings, getter))]) data.presets.push({ key: api + '::' + n, api, label, name: n, active: n === act });
+    }
     const mod = await loadWorldInfoModule();
     data.charLore = mod && Array.isArray(mod.world_info?.charLore) ? mod.world_info.charLore : [];
     // 清掉已不存在的选择
@@ -96,6 +130,7 @@ async function loadData() {
     keep(sel.worlds, data.worlds, x => x);
     keep(sel.themes, data.themes, x => x.name);
     keep(sel.regex, data.regex, x => x);
+    keep(sel.presets, data.presets, x => x.key);
 }
 
 function booksOf(ch) {
@@ -135,7 +170,9 @@ function plan() {
         if (remainingThemes.length) switchTo = remainingThemes.find(n => /^default$|默认/i.test(n)) || remainingThemes.find(n => /dark v 1\.0/i.test(n)) || remainingThemes[0];
         else keptTheme = active; // 不能删光所有主题：保留当前主题
     }
-    return { chars, worlds, cascade, shared, themes: keptTheme ? themes.filter(n => n !== keptTheme) : themes, switchTo, keptTheme, regex, withChats: s.withChats };
+    const presets = data.presets.filter(x => sel.presets.has(x.key) && !x.active);
+    const keptPresets = data.presets.filter(x => sel.presets.has(x.key) && x.active);
+    return { presets, keptPresets, chars, worlds, cascade, shared, themes: keptTheme ? themes.filter(n => n !== keptTheme) : themes, switchTo, keptTheme, regex, withChats: s.withChats };
 }
 
 /* ---------------- 删除 ---------------- */
@@ -164,10 +201,10 @@ async function deleteWorld(name) {
 
 async function runDelete(p, onStep) {
     const c = ctx();
-    const total = p.chars.length + p.worlds.length + p.themes.length + (p.regex.length ? 1 : 0) + (p.switchTo ? 1 : 0);
+    const total = p.presets.length + p.chars.length + p.worlds.length + p.themes.length + (p.regex.length ? 1 : 0) + (p.switchTo ? 1 : 0);
     let done = 0; const fails = [];
     const step = (label) => { done++; onStep(done, total, label); };
-    const ok = { chars: 0, worlds: 0, themes: 0, regex: 0 };
+    const ok = { chars: 0, worlds: 0, themes: 0, regex: 0, presets: 0 };
 
     // 1) 角色卡
     if (p.chars.length) {
@@ -229,9 +266,24 @@ async function runDelete(p, onStep) {
         } catch (e) { fails.push(`正则：${e.message}`); }
         step();
     }
+    // 5) 预设
+    for (const x of p.presets) {
+        onStep(done, total, `删除${x.label}「${x.name}」`);
+        try {
+            if (activePreset(x.api) === x.name) throw new Error('仍在使用中，已跳过');
+            const pm = pmOf(x.api);
+            if (pm?.deletePreset) { const r = await pm.deletePreset(x.name); if (r === false) throw new Error('删除失败'); }
+            else {
+                await post('/api/presets/delete', { name: x.name, apiId: x.api });
+                document.querySelectorAll(`select[data-preset-manager-for="${x.api}"] option`).forEach(o => { if (o.textContent.trim() === x.name) o.remove(); });
+            }
+            ok.presets++;
+        } catch (e) { fails.push(`${x.label}「${x.name}」：${e.message}`); }
+        step();
+    }
     save();
 
-    // 5) 刷新酒馆界面
+    // 6) 刷新酒馆界面
     onStep(total, total, '正在刷新酒馆…');
     try { if (p.chars.length) await c.getCharacters?.(); } catch (e) { console.warn(e); }
     try { if (p.worlds.length && !(await loadWorldInfoModule())) await c.updateWorldInfoList?.(); } catch (e) { console.warn(e); }
@@ -247,7 +299,7 @@ async function runDelete(p, onStep) {
 /* ---------------- 界面 ---------------- */
 let sheet = null;
 let tab = 'chars';
-let query = { chars: '', worlds: '', fx: '' };
+let query = { chars: '', worlds: '', fx: '', presets: '' };
 let busy = false;
 
 function openManager() {
@@ -264,6 +316,7 @@ function openManager() {
       <button data-tab="chars">角色卡<em></em></button>
       <button data-tab="worlds">世界书<em></em></button>
       <button data-tab="fx">美化<em></em></button>
+      <button data-tab="presets">预设<em></em></button>
     </nav>
     <div class="bc-body"></div>
     <footer class="bc-foot">
@@ -293,6 +346,7 @@ function bind() {
             if (a === 'close') closeManager();
             else if (a === 'ask') ask();
             else if (a === 'all' || a === 'invert' || a === 'none') bulk(a, b.dataset.kind);
+            else if (a === 'gall' || a === 'gnone') { const vis = new Set(visible('presets')); data.presets.filter(x => x.api === b.dataset.api && vis.has(x.key)).forEach(x => a === 'gall' ? sel.presets.add(x.key) : sel.presets.delete(x.key)); renderList(); renderSum(); }
             else if (a === 'cancel') hideModal();
             else if (a === 'confirm') doDelete();
             return;
@@ -325,6 +379,7 @@ function visible(kind) {
     if (kind === 'worlds') return data.worlds.filter(m);
     if (kind === 'themes') return data.themes.filter(t => m(t.name)).map(t => t.name);
     if (kind === 'regex') return data.regex.filter(r => m(r.scriptName || '')).map(r => r);
+    if (kind === 'presets') return data.presets.filter(x => m(x.name) || m(x.label)).map(x => x.key);
     return [];
 }
 function bulk(a, kind) {
@@ -339,7 +394,7 @@ function render() {
     if (!sheet) return;
     sheet.querySelectorAll('.bc-tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
     const body = sheet.querySelector('.bc-body');
-    const ph = { chars: '搜索角色名或世界书', worlds: '搜索世界书', fx: '搜索主题或正则名称' }[tab];
+    const ph = { chars: '搜索角色名或世界书', worlds: '搜索世界书', fx: '搜索主题或正则名称', presets: '搜索预设名称' }[tab];
     const s = S();
     body.innerHTML = `
       ${tab === 'chars' ? `
@@ -398,6 +453,22 @@ function renderList() {
               ${box(on || casc.has(w))}<span class="bc-ic">${ICON.book}</span>
               <div class="bc-main"><b><span class="bc-nm">${esc(w)}</span></b><small>${meta}${casc.has(w) ? '<em class="bc-tag del">随角色删除</em>' : ''}</small></div></div>`;
         }).join('')}</div>` : `<div class="bc-empty">${data.worlds.length ? '没有匹配的世界书' : '还没有世界书'}</div>`);
+    } else if (tab === 'presets') {
+        const vis = new Set(visible('presets'));
+        const arr = data.presets.filter(x => vis.has(x.key));
+        let html = toolbar('presets', '全部预设', sel.presets.size, data.presets.length);
+        if (!arr.length) html += `<div class="bc-empty">${data.presets.length ? '没有匹配的预设' : '没有预设'}</div>`;
+        for (const [api, label] of PGROUPS) {
+            const g = arr.filter(x => x.api === api); if (!g.length) continue;
+            const n = g.filter(x => sel.presets.has(x.key)).length;
+            html += `<div class="bc-gap"></div><div class="bc-bar"><div class="bc-bar-t">${label}<span>${n ? `已选 ${n} / ` : ''}${g.length}</span></div><div class="bc-bar-b"><button data-act="gall" data-api="${api}">全选本组</button>${n ? `<button data-act="gnone" data-api="${api}">清空</button>` : ''}</div></div>`;
+            html += `<div class="bc-list">${g.map(x => {
+                const on = sel.presets.has(x.key);
+                return `<div class="bc-item ${on ? 'sel' : ''}" data-kind="presets" data-key="${esc(x.key)}">${box(on)}<span class="bc-ic">${ICON.brush}</span>
+                  <div class="bc-main"><b><span class="bc-nm">${esc(x.name)}</span>${x.active ? '<em class="bc-tag on">使用中</em>' : ''}</b><small>${x.active ? (on ? '正在使用，将保留不删' : '当前使用中') : label}</small></div></div>`;
+            }).join('')}</div>`;
+        }
+        host.innerHTML = html;
     } else {
         const active = ctx().powerUserSettings?.theme;
         const th = visible('themes');
@@ -419,13 +490,13 @@ function renderList() {
             }).join('')}</div>` : `<div class="bc-empty">${data.regex.length ? '没有匹配的正则' : '没有全局正则脚本'}</div>`);
     }
     // tab 计数
-    const cnt = { chars: sel.chars.size, worlds: sel.worlds.size, fx: sel.themes.size + sel.regex.size };
+    const cnt = { chars: sel.chars.size, worlds: sel.worlds.size, fx: sel.themes.size + sel.regex.size, presets: sel.presets.size };
     sheet.querySelectorAll('.bc-tabs button').forEach(b => { b.querySelector('em').textContent = cnt[b.dataset.tab] || ''; });
 }
 
 function summaryParts(p) {
     const fx = p.themes.length + p.regex.length;
-    return [p.chars.length ? `${p.chars.length} 张角色卡` : '', p.worlds.length ? `${p.worlds.length} 本世界书` : '', fx ? `${fx} 个美化` : ''].filter(Boolean);
+    return [p.chars.length ? `${p.chars.length} 张角色卡` : '', p.worlds.length ? `${p.worlds.length} 本世界书` : '', fx ? `${fx} 个美化` : '', p.presets.length ? `${p.presets.length} 个预设` : ''].filter(Boolean);
 }
 function renderSum() {
     if (!sheet) return;
@@ -452,6 +523,7 @@ function ask() {
           ${p.shared.length ? `<div class="bc-cf-sec keep"><div class="bc-cf-h">共用世界书 · 保留<em>${p.shared.length}</em></div><div class="bc-cf-list">${p.shared.map(x => `<div><b>${esc(x.book)}</b><small>仍被 ${esc(x.by.slice(0, 3).join('、'))}${x.by.length > 3 ? ` 等 ${x.by.length} 个角色` : ''} 使用</small></div>`).join('')}</div></div>` : ''}
           ${sec('UI 主题', p.themes, x => x, p.switchTo ? `<div class="bc-cf-note">当前主题会先自动切换到「${esc(p.switchTo)}」</div>` : (p.keptTheme ? `<div class="bc-cf-note">「${esc(p.keptTheme)}」是最后一个主题，保留</div>` : ''))}
           ${sec('正则美化', p.regex, r => r.scriptName || '（未命名）')}
+          ${sec('预设', p.presets, x => x.label + ' · ' + x.name, p.keptPresets.length ? `<div class="bc-cf-note">${p.keptPresets.length} 个正在使用的预设会保留</div>` : '')}
         </div>
         <div class="bc-dl-warn">${ICON.warn}<span>删除后无法恢复</span></div>
         <div class="bc-progress" hidden><div class="bc-pbar"><i></i></div><div class="bc-ptext"></div></div>
@@ -474,9 +546,9 @@ async function doDelete() {
         res = await runDelete(p, (d, t, label) => { bar.style.width = (t ? Math.round(d / t * 100) : 100) + '%'; txt.textContent = `${label || ''}  ${d}/${t}`; });
     } catch (e) { res = { ok: {}, fails: [e.message || String(e)] }; }
     busy = false; m.classList.remove('busy');
-    sel.chars.clear(); sel.worlds.clear(); sel.themes.clear(); sel.regex.clear();
+    sel.chars.clear(); sel.worlds.clear(); sel.themes.clear(); sel.regex.clear(); sel.presets.clear();
     const o = res.ok;
-    const parts = [o.chars ? `${o.chars} 张角色卡` : '', o.worlds ? `${o.worlds} 本世界书` : '', (o.themes + o.regex) ? `${o.themes + o.regex} 个美化` : ''].filter(Boolean);
+    const parts = [o.chars ? `${o.chars} 张角色卡` : '', o.worlds ? `${o.worlds} 本世界书` : '', (o.themes + o.regex) ? `${o.themes + o.regex} 个美化` : '', o.presets ? `${o.presets} 个预设` : ''].filter(Boolean);
     if (res.fails.length) {
         console.warn('[批量清理] 失败项', res.fails);
         toast(`${parts.length ? '已删除 ' + parts.join('、') + '；' : ''}${res.fails.length} 项失败：${res.fails.slice(0, 2).join('；')}`, parts.length ? 'warning' : 'error');
@@ -508,7 +580,7 @@ function addSettingsPanel() {
     <div class="inline-drawer-content">
       <div class="bc-panel">
         <div id="bc-panel-state" class="bc-panel-state"></div>
-        <div class="bc-panel-tip">角色卡（可连带世界书、聊天）· 世界书 · 主题 / 正则美化，多选后确认一次全部删除</div>
+        <div class="bc-panel-tip">角色卡（可连带世界书、聊天）· 世界书 · 主题 / 正则美化 · 预设，多选后确认一次全部删除</div>
         <button class="bc-btn bc-btn-dark bc-open-btn" type="button">打开批量清理</button>
       </div>
     </div>
